@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Build an RSS feed from a public LinkedIn profile.
+"""Build a combined RSS feed from a public LinkedIn profile plus daily Apify
+Instagram and Threads updates.
 
-ORIGIN: AI-generated (Claude Opus 5).
+ORIGIN: AI-generated (Claude Opus 5; extended 2026-12-24 by Gemini with
+Codex gpt-6.3-astra security review).
 
-Reads the logged-out profile page, which embeds a JSON-LD graph of recent
-posts (full text + timestamps). For posts not already cached, fetches the post
-permalink once to pick up images and resolve the lnkd.in shortlinks. Everything
-is kept in posts.json so each run only touches new posts.
+LinkedIn runs hourly from the public JSON-LD profile graph. Instagram and
+Threads run at most once per day (gated by UTC hour and Apify server-side
+run history) whenever remaining Apify credit covers the combined run cap.
+Everything merges into one chronological posts.json cache and public/feed.xml.
 """
 
 import html
@@ -15,15 +17,28 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
 PROFILE = os.environ["PROFILE"]
 AUTHOR = os.environ["AUTHOR"]
 OUT_DIR = os.environ.get("OUT_DIR", "public")
 CACHE = os.environ.get("CACHE_FILE", "posts.json")
-KEEP = 60
+KEEP = 100
+
+APIFY_TOKEN = (os.environ.get("APIFY_TOKEN") or "").strip()
+IG_HANDLE = (os.environ.get("IG_HANDLE") or "").strip().lstrip("@")
+THREADS_HANDLE = (os.environ.get("THREADS_HANDLE") or "").strip().lstrip("@")
+APIFY_HOUR_UTC = int(os.environ.get("APIFY_HOUR_UTC", "6"))
+APIFY_FORCE = (os.environ.get("APIFY_FORCE") or "0").strip().lower() in ("1", "true", "yes")
+
+APIFY_MIN_REMAINING_USD = 0.40
+APIFY_IG_CAP_USD = 0.25
+APIFY_THREADS_CAP_USD = 0.10
+APIFY_DEDUP_HOURS = 20
+APIFY_POLL_TIMEOUT_SECS = 120
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -44,7 +59,19 @@ def get(url, tries=3):
         except Exception as e:  # noqa: BLE001
             last = e
             time.sleep(3 * (n + 1))
-    raise RuntimeError("fetch failed %s: %s" % (url, last))
+    raise RuntimeError("fetch failed (%s)" % type(last).__name__)
+
+
+def parse_iso_utc(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def profile_posts(page):
@@ -63,6 +90,7 @@ def profile_posts(page):
         if not url:
             continue
         out.append({
+            "source": "linkedin",
             "url": url,
             "text": n.get("text") or "",
             "date": n.get("datePublished") or "",
@@ -75,12 +103,15 @@ def post_id(url):
     return m.group(1) if m else url
 
 
-def own_card(page):
-    """A post page stacks several activity cards; keep only the first one.
+def cache_key(p):
+    src = p.get("source") or "linkedin"
+    if src in ("instagram", "threads") and p.get("guid"):
+        return p["guid"]
+    return post_id(p["url"])
 
-    Each card carries a pair of `..._ellipsis-menu` markers ahead of its body,
-    so the target post ends at the first marker that follows its own text.
-    """
+
+def own_card(page):
+    """A post page stacks several activity cards; keep only the first one."""
     marks = [m.start() for m in re.finditer("main-feed-activity-card__ellipsis-menu", page)]
     body = re.search(r"attributed-text-segment-list__content", page)
     start = body.start() if body else 0
@@ -106,7 +137,7 @@ def enrich(url, text):
     try:
         page = get(url)
     except Exception as e:  # noqa: BLE001
-        print("  ! enrich failed: %s" % e, file=sys.stderr)
+        print("  ! enrich failed (%s)" % type(e).__name__, file=sys.stderr)
         return extra
 
     card = own_card(page)
@@ -131,58 +162,324 @@ def enrich(url, text):
     return extra
 
 
+# ---------------------------------------------------------------------------
+# Apify daily polling (Instagram + Threads) — Header Bearer auth only,
+# sanitized logs, server-side dedup, bounded polling with abort on timeout.
+
+
+class ApifyError(RuntimeError):
+    """Sanitized Apify error carrying only HTTP status or category."""
+
+
+def apify_json(method, path, body=None, timeout=30):
+    url = "https://api.apify.com/v2/" + path.lstrip("/")
+    headers = {
+        "Authorization": "Bearer " + APIFY_TOKEN,
+        "User-Agent": "notes-feed/1.0",
+        "Accept": "application/json",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise ApifyError("HTTP %d" % e.code) from None
+    except urllib.error.URLError:
+        raise ApifyError("network_error") from None
+    except Exception as e:  # noqa: BLE001
+        raise ApifyError(type(e).__name__) from None
+
+
+def apify_remaining_usd():
+    data = apify_json("GET", "users/me/limits").get("data") or {}
+    max_usd = (data.get("limits") or {}).get("maxMonthlyUsageUsd")
+    used_usd = (data.get("current") or {}).get("monthlyUsageUsd")
+    if max_usd is None or used_usd is None:
+        raise ApifyError("missing_limits")
+    return float(max_usd) - float(used_usd)
+
+
+def apify_actor_id(actor_slug):
+    data = apify_json("GET", "acts/" + actor_slug).get("data") or {}
+    return data.get("id")
+
+
+def apify_recent_run(actor_id, recent_runs, now_utc):
+    cutoff = now_utc - timedelta(hours=APIFY_DEDUP_HOURS)
+    for run in recent_runs:
+        if run.get("actId") != actor_id:
+            continue
+        started = parse_iso_utc(run.get("startedAt"))
+        if started and started >= cutoff:
+            return run
+    return None
+
+
+def apify_run_and_fetch(label, actor_slug, payload, cap_usd, recent_runs, now_utc):
+    actor_id = apify_actor_id(actor_slug)
+    if not actor_id:
+        print("apify %s: actor lookup failed; skipping" % label, file=sys.stderr)
+        return []
+
+    prior = apify_recent_run(actor_id, recent_runs, now_utc)
+    if prior:
+        st = prior.get("status")
+        if st == "SUCCEEDED" and prior.get("defaultDatasetId"):
+            print("apify %s: reusing succeeded run within %dh" % (label, APIFY_DEDUP_HOURS))
+            return apify_json("GET", "datasets/%s/items?format=json&clean=true" % prior["defaultDatasetId"], timeout=60)
+        print("apify %s: skipped (recent run status=%s within %dh)" % (label, st, APIFY_DEDUP_HOURS))
+        return []
+
+    run = apify_json(
+        "POST",
+        "acts/%s/runs?maxTotalChargeUsd=%.2f" % (actor_slug, cap_usd),
+        body=payload,
+        timeout=30,
+    ).get("data") or {}
+    run_id = run.get("id")
+    dataset_id = run.get("defaultDatasetId")
+    if not run_id or not dataset_id:
+        raise ApifyError("missing_run_id")
+
+    deadline = time.monotonic() + APIFY_POLL_TIMEOUT_SECS
+    status = run.get("status") or "READY"
+    while status not in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"):
+        if time.monotonic() >= deadline:
+            try:
+                apify_json("POST", "actor-runs/%s/abort" % run_id, timeout=15)
+            except ApifyError:
+                pass
+            print("apify %s: aborted after %ds poll timeout" % (label, APIFY_POLL_TIMEOUT_SECS), file=sys.stderr)
+            return []
+        time.sleep(5)
+        st_data = apify_json("GET", "actor-runs/%s" % run_id, timeout=20).get("data") or {}
+        status = st_data.get("status") or status
+
+    if status != "SUCCEEDED":
+        print("apify %s: run ended with status=%s" % (label, status), file=sys.stderr)
+        return []
+
+    items = apify_json("GET", "datasets/%s/items?format=json&clean=true" % dataset_id, timeout=60)
+    return items if isinstance(items, list) else []
+
+
+def normalize_instagram(items):
+    out = []
+    for r in items:
+        sc = (r.get("shortCode") or r.get("code") or "").strip()
+        ts = parse_iso_utc(r.get("timestamp"))
+        url = (r.get("url") or "").strip()
+        if not sc or not ts or not url:
+            continue
+        imgs = []
+        for ch in r.get("childPosts") or []:
+            u = ch.get("displayUrl")
+            if isinstance(u, str) and u.startswith("http") and u not in imgs:
+                imgs.append(u)
+        for u in r.get("images") or []:
+            if isinstance(u, str) and u.startswith("http") and u not in imgs:
+                imgs.append(u)
+        if not imgs and isinstance(r.get("displayUrl"), str) and r["displayUrl"].startswith("http"):
+            imgs.append(r["displayUrl"])
+        out.append({
+            "source": "instagram",
+            "guid": "ig:" + sc,
+            "url": url,
+            "date": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "location": (r.get("locationName") or "").strip(),
+            "text": (r.get("caption") or "").strip(),
+            "images": imgs[:8],
+            "links": {},
+        })
+    return out
+
+
+def normalize_threads(items):
+    out = []
+    for r in items:
+        if r.get("dataType") != "post":
+            continue
+        url = (r.get("url") or "").strip()
+        pid = str(r.get("id") or "").strip()
+        if not pid and "/post/" in url:
+            pid = url.rstrip("/").split("/post/")[-1].split("?")[0]
+        ts = parse_iso_utc(r.get("createdAt"))
+        if not pid or not ts or not url:
+            continue
+        imgs = []
+        for u in (r.get("images") or []) + (r.get("mediaUrls") or []):
+            if isinstance(u, str) and u.startswith("http") and u not in imgs:
+                imgs.append(u)
+        text = (r.get("text") or "").strip()
+        preview_url = (r.get("linkPreviewUrl") or "").strip()
+        if preview_url and preview_url.startswith("http") and preview_url not in text:
+            text = (text + "\n\n" + preview_url).strip()
+        out.append({
+            "source": "threads",
+            "guid": "th:" + pid,
+            "url": url,
+            "date": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "text": text,
+            "images": imgs[:8],
+            "links": {},
+        })
+    return out
+
+
+def fetch_apify_posts(now_utc):
+    if not APIFY_TOKEN or (not IG_HANDLE and not THREADS_HANDLE):
+        print("apify: disabled (no token or handles configured)")
+        return []
+    if not APIFY_FORCE and now_utc.hour != APIFY_HOUR_UTC:
+        print("apify: skipped (UTC hour %02d != %02d)" % (now_utc.hour, APIFY_HOUR_UTC))
+        return []
+
+    try:
+        remaining = apify_remaining_usd()
+    except ApifyError as e:
+        print("apify: limits check failed (%s); skipping" % e, file=sys.stderr)
+        return []
+
+    if remaining < APIFY_MIN_REMAINING_USD:
+        print("apify: skipped (remaining credit $%.2f < $%.2f)" % (remaining, APIFY_MIN_REMAINING_USD))
+        return []
+
+    try:
+        recent_runs = (apify_json("GET", "actor-runs?desc=true&limit=20").get("data") or {}).get("items") or []
+    except ApifyError as e:
+        print("apify: run-history check failed (%s); failing closed" % e, file=sys.stderr)
+        return []
+
+    collected = []
+    if IG_HANDLE:
+        try:
+            ig_payload = {
+                "addParentData": False,
+                "directUrls": ["https://www.instagram.com/%s/" % IG_HANDLE],
+                "resultsLimit": 25,
+                "resultsType": "posts",
+                "onlyPostsNewerThan": "10 days",
+            }
+            raw_ig = apify_run_and_fetch(
+                "instagram", "apify~instagram-scraper", ig_payload, APIFY_IG_CAP_USD, recent_runs, now_utc
+            )
+            ig_posts = normalize_instagram(raw_ig)
+            print("apify instagram: %d posts fetched" % len(ig_posts))
+            collected.extend(ig_posts)
+        except ApifyError as e:
+            print("apify instagram: failed (%s)" % e, file=sys.stderr)
+
+    if THREADS_HANDLE:
+        try:
+            th_payload = {
+                "usernames": [THREADS_HANDLE],
+                "maxItemsPerInput": 40,
+                "postedAfter": "10 days",
+                "includeViewCounts": False,
+                "includeReplyViewCounts": False,
+                "includeReplies": False,
+                "includeNestedReplies": False,
+            }
+            raw_th = apify_run_and_fetch(
+                "threads", "deepmine~threads-scraper", th_payload, APIFY_THREADS_CAP_USD, recent_runs, now_utc
+            )
+            th_posts = normalize_threads(raw_th)
+            print("apify threads: %d posts fetched" % len(th_posts))
+            collected.extend(th_posts)
+        except ApifyError as e:
+            print("apify threads: failed (%s)" % e, file=sys.stderr)
+
+    return collected
+
+
+# ---------------------------------------------------------------------------
+# RSS rendering
+
+
 def render_item(p):
     esc = html.escape
+    src = p.get("source") or "linkedin"
+    dt = parse_iso_utc(p.get("date"))
+    if dt is None:
+        return None
+
     body = []
     text = (p.get("text") or "").strip()
     for short, real in (p.get("links") or {}).items():
         text = text.replace(short, real)
+
+    location = (p.get("location") or "").strip()
+    if src == "instagram" and location:
+        body.append("<p><strong>Location:</strong> %s</p>" % esc(location))
+
     if text:
         safe = esc(text).replace("\n", "<br/>\n")
         safe = re.sub(r'(https?://[^\s<]+)', r'<a href="\1">\1</a>', safe)
         body.append("<p>%s</p>" % safe)
+
     for img in p.get("images", []):
         body.append('<p><img src="%s" alt=""/></p>' % esc(img))
-    body.append('<p><a href="%s">View on LinkedIn</a></p>' % esc(p["url"]))
+
+    if src == "instagram":
+        body.append('<p><a href="%s">View on Instagram</a></p>' % esc(p["url"]))
+        snippet = " ".join(text.split())
+        if len(snippet) > 75:
+            snippet = snippet[:72].rsplit(" ", 1)[0] + "…"
+        if location and snippet:
+            title = "[Instagram] %s: %s" % (location, snippet)
+        elif location:
+            title = "[Instagram] %s" % location
+        elif snippet:
+            title = "[Instagram] %s" % snippet
+        else:
+            title = "[Instagram] Photo"
+        guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
+    elif src == "threads":
+        body.append('<p><a href="%s">View on Threads</a></p>' % esc(p["url"]))
+        snippet = " ".join(text.split())
+        if len(snippet) > 80:
+            snippet = snippet[:77].rsplit(" ", 1)[0] + "…"
+        title = "[Threads] %s" % (snippet or "Post")
+        guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
+    else:
+        body.append('<p><a href="%s">View on LinkedIn</a></p>' % esc(p["url"]))
+        title = " ".join(text.split())
+        if len(title) > 90:
+            title = title[:87].rsplit(" ", 1)[0] + "…"
+        if not title:
+            title = "LinkedIn post"
+        guid_tag = '<guid isPermaLink="true">%s</guid>' % esc(p["url"])
+
     content = "\n".join(body)
-
-    title = " ".join(text.split())
-    if len(title) > 90:
-        title = title[:87].rsplit(" ", 1)[0] + "…"
-    if not title:
-        title = "LinkedIn post"
-
-    try:
-        dt = datetime.fromisoformat(p["date"].replace("Z", "+00:00"))
-    except Exception:  # noqa: BLE001
-        dt = datetime.now(timezone.utc)
-
     return """    <item>
       <title>%s</title>
       <link>%s</link>
-      <guid isPermaLink="true">%s</guid>
+      %s
       <pubDate>%s</pubDate>
       <description><![CDATA[%s]]></description>
-    </item>""" % (esc(title), esc(p["url"]), esc(p["url"]),
-                  format_datetime(dt), content)
+    </item>""" % (esc(title), esc(p["url"]), guid_tag, format_datetime(dt), content)
 
 
 def main():
+    now_utc = datetime.now(timezone.utc)
     cache = {}
     if os.path.exists(CACHE):
         with open(CACHE, encoding="utf-8") as f:
             cache = json.load(f)
 
+    # 1. LinkedIn (hourly)
     try:
         found = profile_posts(get(PROFILE))
     except Exception as e:  # noqa: BLE001
         if not cache:
             raise
-        print("profile fetch failed (%s); rebuilding from cache" % e, file=sys.stderr)
+        print("profile fetch failed (%s); rebuilding from cache" % type(e).__name__, file=sys.stderr)
         found = []
-    print("profile: %d posts" % len(found))
-    if not found and not cache:
-        raise SystemExit("no posts found and no cache - refusing to write empty feed")
+    print("linkedin: %d posts" % len(found))
 
     new = 0
     for p in found:
@@ -193,38 +490,50 @@ def main():
             if p["date"]:
                 cache[pid]["date"] = p["date"]
             continue
-        print("  + new %s" % pid)
+        print("  + new linkedin %s" % pid)
         p.update(enrich(p["url"], p["text"]))
         cache[pid] = p
         new += 1
         time.sleep(2)
 
-    items = sorted(cache.values(), key=lambda x: x.get("date", ""), reverse=True)[:KEEP]
-    cache = dict((post_id(p["url"]), p) for p in items)
+    # 2. Apify Instagram + Threads (daily gated)
+    apify_posts = fetch_apify_posts(now_utc)
+    for p in apify_posts:
+        k = cache_key(p)
+        if k not in cache:
+            new += 1
+        cache[k] = p
+
+    if not cache:
+        raise SystemExit("no posts found and no cache - refusing to write empty feed")
+
+    valid_items = [p for p in cache.values() if parse_iso_utc(p.get("date")) is not None]
+    items = sorted(valid_items, key=lambda x: parse_iso_utc(x["date"]), reverse=True)[:KEEP]
+    cache = {cache_key(p): p for p in items}
     with open(CACHE, "w", encoding="utf-8") as f:
         json.dump(cache, f, indent=1, ensure_ascii=False)
 
-    now = format_datetime(datetime.now(timezone.utc))
-    body = "\n".join(render_item(p) for p in items)
+    rendered = [r for r in (render_item(p) for p in items) if r]
+    now_rfc = format_datetime(now_utc)
     feed = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
     <title>Notes</title>
     <link>%s</link>
     <atom:link href="%s" rel="self" type="application/rss+xml"/>
-    <description>Saved posts, with full text and images.</description>
+    <description>Saved posts across LinkedIn, Instagram, and Threads, with full text and images.</description>
     <language>en</language>
     <lastBuildDate>%s</lastBuildDate>
     <ttl>60</ttl>
 %s
   </channel>
 </rss>
-""" % (PROFILE, os.environ.get("FEED_URL", ""), now, body)
+""" % (PROFILE, os.environ.get("FEED_URL", ""), now_rfc, "\n".join(rendered))
 
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "feed.xml"), "w", encoding="utf-8") as f:
         f.write(feed)
-    print("wrote %s/feed.xml - %d items, %d new" % (OUT_DIR, len(items), new))
+    print("wrote %s/feed.xml - %d items, %d new" % (OUT_DIR, len(rendered), new))
 
 
 if __name__ == "__main__":
