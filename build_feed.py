@@ -6,9 +6,10 @@ ORIGIN: AI-generated (Claude Opus 5; extended 2026-12-24 by Gemini with
 Codex gpt-6.3-astra security review).
 
 LinkedIn runs hourly from the public JSON-LD profile graph. Instagram and
-Threads run at most once per day (gated by UTC hour and Apify server-side
-run history) whenever remaining Apify credit covers the combined run cap.
-Everything merges into one chronological posts.json cache and public/feed.xml.
+Threads run at most once per 20 hours (gated by Apify server-side run history)
+whenever remaining Apify credit covers the combined run cap. Everything merges
+into one chronological posts.json cache and public/feed.xml, suppressing
+Threads cross-posts that duplicate a LinkedIn post.
 """
 
 import html
@@ -18,6 +19,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -31,7 +33,6 @@ KEEP = 100
 APIFY_TOKEN = (os.environ.get("APIFY_TOKEN") or "").strip()
 IG_HANDLE = (os.environ.get("IG_HANDLE") or "").strip().lstrip("@")
 THREADS_HANDLE = (os.environ.get("THREADS_HANDLE") or "").strip().lstrip("@")
-APIFY_HOUR_UTC = int(os.environ.get("APIFY_HOUR_UTC", "6"))
 APIFY_FORCE = (os.environ.get("APIFY_FORCE") or "0").strip().lower() in ("1", "true", "yes")
 
 APIFY_MIN_REMAINING_USD = 0.40
@@ -39,6 +40,7 @@ APIFY_IG_CAP_USD = 0.25
 APIFY_THREADS_CAP_USD = 0.10
 APIFY_DEDUP_HOURS = 20
 APIFY_POLL_TIMEOUT_SECS = 120
+VIDEO_EXTS = (".mp4", ".mov", ".webm", ".m4v")
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -225,7 +227,7 @@ def apify_run_and_fetch(label, actor_slug, payload, cap_usd, recent_runs, now_ut
         print("apify %s: actor lookup failed; skipping" % label, file=sys.stderr)
         return []
 
-    prior = apify_recent_run(actor_id, recent_runs, now_utc)
+    prior = None if APIFY_FORCE else apify_recent_run(actor_id, recent_runs, now_utc)
     if prior:
         st = prior.get("status")
         if st == "SUCCEEDED" and prior.get("defaultDatasetId"):
@@ -298,6 +300,13 @@ def normalize_instagram(items):
     return out
 
 
+def is_image_url(url):
+    if not isinstance(url, str) or not url.startswith("http"):
+        return False
+    path = urllib.parse.urlsplit(url).path.lower()
+    return not path.endswith(VIDEO_EXTS)
+
+
 def normalize_threads(items):
     out = []
     for r in items:
@@ -311,8 +320,8 @@ def normalize_threads(items):
         if not pid or not ts or not url:
             continue
         imgs = []
-        for u in (r.get("images") or []) + (r.get("mediaUrls") or []):
-            if isinstance(u, str) and u.startswith("http") and u not in imgs:
+        for u in r.get("images") or []:
+            if is_image_url(u) and u not in imgs:
                 imgs.append(u)
         text = (r.get("text") or "").strip()
         preview_url = (r.get("linkPreviewUrl") or "").strip()
@@ -333,9 +342,6 @@ def normalize_threads(items):
 def fetch_apify_posts(now_utc):
     if not APIFY_TOKEN or (not IG_HANDLE and not THREADS_HANDLE):
         print("apify: disabled (no token or handles configured)")
-        return []
-    if not APIFY_FORCE and now_utc.hour != APIFY_HOUR_UTC:
-        print("apify: skipped (UTC hour %02d != %02d)" % (now_utc.hour, APIFY_HOUR_UTC))
         return []
 
     try:
@@ -377,6 +383,7 @@ def fetch_apify_posts(now_utc):
         try:
             th_payload = {
                 "usernames": [THREADS_HANDLE],
+                "profileContent": ["posts"],
                 "maxItemsPerInput": 40,
                 "postedAfter": "10 days",
                 "includeViewCounts": False,
@@ -394,6 +401,32 @@ def fetch_apify_posts(now_utc):
             print("apify threads: failed (%s)" % e, file=sys.stderr)
 
     return collected
+
+
+def norm_crosspost_text(text):
+    t = re.sub(r"https?://\S+", "", (text or "").lower())
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def is_linkedin_crosspost(post, linkedin_index):
+    if (post.get("source") or "linkedin") != "threads":
+        return False
+    dt = parse_iso_utc(post.get("date"))
+    tn = norm_crosspost_text(post.get("text"))
+    if not dt or not tn:
+        return False
+    tw = set(tn.split())
+    for ldt, ln, lw in linkedin_index:
+        if abs((dt - ldt).total_seconds()) > 72 * 3600:
+            continue
+        if tn == ln:
+            return True
+        if len(tn) >= 30 and len(ln) >= 30:
+            if tn[:40] == ln[:40] or tn in ln or ln in tn:
+                return True
+            if (len(tw & lw) / max(1, len(tw | lw))) >= 0.70:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +455,8 @@ def render_item(p):
         body.append("<p>%s</p>" % safe)
 
     for img in p.get("images", []):
-        body.append('<p><img src="%s" alt=""/></p>' % esc(img))
+        if is_image_url(img):
+            body.append('<p><img src="%s" alt=""/></p>' % esc(img))
 
     if src == "instagram":
         body.append('<p><a href="%s">View on Instagram</a></p>' % esc(p["url"]))
@@ -508,7 +542,26 @@ def main():
         raise SystemExit("no posts found and no cache - refusing to write empty feed")
 
     valid_items = [p for p in cache.values() if parse_iso_utc(p.get("date")) is not None]
-    items = sorted(valid_items, key=lambda x: parse_iso_utc(x["date"]), reverse=True)[:KEEP]
+    linkedin_index = []
+    for p in valid_items:
+        if (p.get("source") or "linkedin") == "linkedin":
+            ln = norm_crosspost_text(p.get("text"))
+            if ln:
+                linkedin_index.append((parse_iso_utc(p["date"]), ln, set(ln.split())))
+
+    deduped = []
+    suppressed = 0
+    for p in valid_items:
+        if is_linkedin_crosspost(p, linkedin_index):
+            suppressed += 1
+            continue
+        if p.get("images"):
+            p["images"] = [u for u in p["images"] if is_image_url(u)]
+        deduped.append(p)
+    if suppressed:
+        print("threads: suppressed %d LinkedIn cross-posts" % suppressed)
+
+    items = sorted(deduped, key=lambda x: parse_iso_utc(x["date"]), reverse=True)[:KEEP]
     cache = {cache_key(p): p for p in items}
     with open(CACHE, "w", encoding="utf-8") as f:
         json.dump(cache, f, indent=1, ensure_ascii=False)

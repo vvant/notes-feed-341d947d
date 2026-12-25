@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       run_apify:
-        description: "Force Apify Instagram + Threads check outside the daily 06:17 UTC window"
+        description: "Force fresh Apify Instagram + Threads runs (bypasses 20h dedup)"
         required: false
         type: boolean
         default: false
@@ -51,7 +51,6 @@ jobs:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           IG_HANDLE: ${{ secrets.IG_HANDLE }}
           THREADS_HANDLE: ${{ secrets.THREADS_HANDLE }}
-          APIFY_HOUR_UTC: "6"
           APIFY_FORCE: ${{ inputs.run_apify == true && '1' || '0' }}
           FEED_URL: https://vvant.github.io/notes-feed-341d947d/feed.xml
         run: python3 build_feed.py
