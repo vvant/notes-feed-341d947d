@@ -34,6 +34,7 @@ APIFY_TOKEN = (os.environ.get("APIFY_TOKEN") or "").strip()
 IG_HANDLE = (os.environ.get("IG_HANDLE") or "").strip().lstrip("@")
 THREADS_HANDLE = (os.environ.get("THREADS_HANDLE") or "").strip().lstrip("@")
 APIFY_FORCE = (os.environ.get("APIFY_FORCE") or "0").strip().lower() in ("1", "true", "yes")
+APIFY_LOOKBACK_DAYS = max(1, min(90, int(os.environ.get("APIFY_LOOKBACK_DAYS") or "10")))
 
 APIFY_MIN_REMAINING_USD = 0.40
 APIFY_IG_CAP_USD = 0.25
@@ -361,14 +362,15 @@ def fetch_apify_posts(now_utc):
         return []
 
     collected = []
+    lookback = "%d days" % APIFY_LOOKBACK_DAYS
     if IG_HANDLE:
         try:
             ig_payload = {
                 "addParentData": False,
                 "directUrls": ["https://www.instagram.com/%s/" % IG_HANDLE],
-                "resultsLimit": 25,
+                "resultsLimit": max(25, APIFY_LOOKBACK_DAYS),
                 "resultsType": "posts",
-                "onlyPostsNewerThan": "10 days",
+                "onlyPostsNewerThan": lookback,
             }
             raw_ig = apify_run_and_fetch(
                 "instagram", "apify~instagram-scraper", ig_payload, APIFY_IG_CAP_USD, recent_runs, now_utc
@@ -384,8 +386,8 @@ def fetch_apify_posts(now_utc):
             th_payload = {
                 "usernames": [THREADS_HANDLE],
                 "profileContent": ["posts"],
-                "maxItemsPerInput": 40,
-                "postedAfter": "10 days",
+                "maxItemsPerInput": max(40, APIFY_LOOKBACK_DAYS * 4),
+                "postedAfter": lookback,
                 "includeViewCounts": False,
                 "includeReplyViewCounts": False,
                 "includeReplies": False,
@@ -446,8 +448,13 @@ def render_item(p):
         text = text.replace(short, real)
 
     location = (p.get("location") or "").strip()
-    if src == "instagram" and location:
-        body.append("<p><strong>Location:</strong> %s</p>" % esc(location))
+    if src == "instagram":
+        if location:
+            body.append("<p><strong>Instagram</strong> - %s</p>" % esc(location))
+        else:
+            body.append("<p><strong>Instagram</strong></p>")
+    elif src == "threads":
+        body.append("<p><strong>Threads</strong></p>")
 
     if text:
         safe = esc(text).replace("\n", "<br/>\n")
@@ -461,23 +468,25 @@ def render_item(p):
     if src == "instagram":
         body.append('<p><a href="%s">View on Instagram</a></p>' % esc(p["url"]))
         snippet = " ".join(text.split())
-        if len(snippet) > 75:
-            snippet = snippet[:72].rsplit(" ", 1)[0] + "…"
+        if len(snippet) > 85:
+            snippet = snippet[:82].rsplit(" ", 1)[0] + "…"
         if location and snippet:
-            title = "[Instagram] %s: %s" % (location, snippet)
+            title = "%s: %s" % (location, snippet)
         elif location:
-            title = "[Instagram] %s" % location
+            title = location
         elif snippet:
-            title = "[Instagram] %s" % snippet
+            title = snippet
         else:
-            title = "[Instagram] Photo"
+            title = "Photo"
+        category = "Instagram"
         guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
     elif src == "threads":
         body.append('<p><a href="%s">View on Threads</a></p>' % esc(p["url"]))
         snippet = " ".join(text.split())
-        if len(snippet) > 80:
-            snippet = snippet[:77].rsplit(" ", 1)[0] + "…"
-        title = "[Threads] %s" % (snippet or "Post")
+        if len(snippet) > 90:
+            snippet = snippet[:87].rsplit(" ", 1)[0] + "…"
+        title = snippet or "Post"
+        category = "Threads"
         guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
     else:
         body.append('<p><a href="%s">View on LinkedIn</a></p>' % esc(p["url"]))
@@ -486,16 +495,18 @@ def render_item(p):
             title = title[:87].rsplit(" ", 1)[0] + "…"
         if not title:
             title = "LinkedIn post"
+        category = "LinkedIn"
         guid_tag = '<guid isPermaLink="true">%s</guid>' % esc(p["url"])
 
     content = "\n".join(body)
     return """    <item>
       <title>%s</title>
       <link>%s</link>
+      <category>%s</category>
       %s
       <pubDate>%s</pubDate>
       <description><![CDATA[%s]]></description>
-    </item>""" % (esc(title), esc(p["url"]), guid_tag, format_datetime(dt), content)
+    </item>""" % (esc(title), esc(p["url"]), esc(category), guid_tag, format_datetime(dt), content)
 
 
 def main():

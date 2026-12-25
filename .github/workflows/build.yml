@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: false
+      lookback_days:
+        description: "Days of Apify Instagram + Threads history to pull (1-90, default 10)"
+        required: false
+        type: string
+        default: "10"
   push:
     branches: [main]
 
@@ -52,6 +57,7 @@ jobs:
           IG_HANDLE: ${{ secrets.IG_HANDLE }}
           THREADS_HANDLE: ${{ secrets.THREADS_HANDLE }}
           APIFY_FORCE: ${{ inputs.run_apify == true && '1' || '0' }}
+          APIFY_LOOKBACK_DAYS: ${{ inputs.lookback_days || '10' }}
           FEED_URL: https://vvant.github.io/notes-feed-341d947d/feed.xml
         run: python3 build_feed.py
 
