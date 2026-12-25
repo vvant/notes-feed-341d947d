@@ -53,6 +53,8 @@ jobs:
         env:
           PROFILE: ${{ secrets.PROFILE }}
           AUTHOR: ${{ secrets.AUTHOR }}
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SITE_ICON: ${{ secrets.SITE_ICON }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           IG_HANDLE: ${{ secrets.IG_HANDLE }}
           THREADS_HANDLE: ${{ secrets.THREADS_HANDLE }}

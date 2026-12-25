@@ -26,6 +26,8 @@ from email.utils import format_datetime
 
 PROFILE = os.environ["PROFILE"]
 AUTHOR = os.environ["AUTHOR"]
+SITE_URL = (os.environ.get("SITE_URL") or "").strip() or PROFILE
+SITE_ICON = (os.environ.get("SITE_ICON") or "").strip()
 OUT_DIR = os.environ.get("OUT_DIR", "public")
 CACHE = os.environ.get("CACHE_FILE", "posts.json")
 KEEP = 100
@@ -435,6 +437,29 @@ def is_linkedin_crosspost(post, linkedin_index):
 # RSS rendering
 
 
+def smart_title(text, location="", src="linkedin"):
+    """Build a short, scannable ~50-char title rather than a long mid-sentence wall."""
+    if src == "instagram" and location:
+        return location[:56]
+    raw = (text or "").strip()
+    if not raw:
+        return "Photo" if src == "instagram" else "Post"
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    cleaned = re.sub(r"https?://\S+", "", first_line)
+    cleaned = " ".join(cleaned.split()).strip(" -–—:;,")
+    if not cleaned:
+        return "Photo" if src == "instagram" else "Post"
+    if len(cleaned) <= 55:
+        return cleaned
+    # Prefer cutting at a natural sentence or clause boundary between 16 and 55 chars
+    for pat in (r"^(.{16,54}?[.?!])(?:\s|$)", r"^(.{16,52}?)(?:\s[-–—:]\s|:\s)"):
+        m = re.match(pat, cleaned)
+        if m:
+            return m.group(1).strip()
+    cut = cleaned[:52].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+    return (cut or cleaned[:50]) + "…"
+
+
 def render_item(p):
     esc = html.escape
     src = p.get("source") or "linkedin"
@@ -467,34 +492,17 @@ def render_item(p):
 
     if src == "instagram":
         body.append('<p><a href="%s">View on Instagram</a></p>' % esc(p["url"]))
-        snippet = " ".join(text.split())
-        if len(snippet) > 85:
-            snippet = snippet[:82].rsplit(" ", 1)[0] + "…"
-        if location and snippet:
-            title = "%s: %s" % (location, snippet)
-        elif location:
-            title = location
-        elif snippet:
-            title = snippet
-        else:
-            title = "Photo"
+        title = smart_title(text, location=location, src="instagram")
         category = "Instagram"
         guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
     elif src == "threads":
         body.append('<p><a href="%s">View on Threads</a></p>' % esc(p["url"]))
-        snippet = " ".join(text.split())
-        if len(snippet) > 90:
-            snippet = snippet[:87].rsplit(" ", 1)[0] + "…"
-        title = snippet or "Post"
+        title = smart_title(text, src="threads")
         category = "Threads"
         guid_tag = '<guid isPermaLink="false">%s</guid>' % esc(p["guid"])
     else:
         body.append('<p><a href="%s">View on LinkedIn</a></p>' % esc(p["url"]))
-        title = " ".join(text.split())
-        if len(title) > 90:
-            title = title[:87].rsplit(" ", 1)[0] + "…"
-        if not title:
-            title = "LinkedIn post"
+        title = smart_title(text, src="linkedin")
         category = "LinkedIn"
         guid_tag = '<guid isPermaLink="true">%s</guid>' % esc(p["url"])
 
@@ -579,20 +587,29 @@ def main():
 
     rendered = [r for r in (render_item(p) for p in items) if r]
     now_rfc = format_datetime(now_utc)
+    image_xml = ""
+    if SITE_ICON:
+        image_xml = (
+            "    <image>\n"
+            "      <url>%s</url>\n"
+            "      <title>Notes</title>\n"
+            "      <link>%s</link>\n"
+            "    </image>\n"
+        ) % (html.escape(SITE_ICON), html.escape(SITE_URL))
     feed = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
     <title>Notes</title>
     <link>%s</link>
     <atom:link href="%s" rel="self" type="application/rss+xml"/>
-    <description>Saved posts across LinkedIn, Instagram, and Threads, with full text and images.</description>
+%s    <description>Saved posts across LinkedIn, Instagram, and Threads, with full text and images.</description>
     <language>en</language>
     <lastBuildDate>%s</lastBuildDate>
     <ttl>60</ttl>
 %s
   </channel>
 </rss>
-""" % (PROFILE, os.environ.get("FEED_URL", ""), now_rfc, "\n".join(rendered))
+""" % (html.escape(SITE_URL), html.escape(os.environ.get("FEED_URL", "")), image_xml, now_rfc, "\n".join(rendered))
 
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "feed.xml"), "w", encoding="utf-8") as f:
